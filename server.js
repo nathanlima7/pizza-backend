@@ -1,5 +1,5 @@
 // ============================================================
-// PIZZA DA FAMÍLIA - BACKEND v4
+// PIZZA DA FAMÍLIA - BACKEND v5
 // Node.js + Express + SSE (cliente e ADM) + Web Push
 // Estado 100% em memória (sem persistência)
 // ============================================================
@@ -58,7 +58,49 @@ const pushSubscriptions = new Map();         // id -> subscription (cliente)
 const admPushSubscriptions = new Map();      // endpoint -> subscription (ADM)
 const MAX_ORDERS = 200;
 
+// ============================================================
+// DADOS DE NEGÓCIO (duplicados do frontend para validação)
+// ============================================================
+const PIZZA_SIZES = {
+  pequena: { price: 30.00, maxFlavors: 2, slices: 4,  label: 'Pequena' },
+  media:   { price: 40.00, maxFlavors: 2, slices: 6,  label: 'Média'   },
+  grande:  { price: 50.00, maxFlavors: 2, slices: 8,  label: 'Grande'  },
+  familia: { price: 60.00, maxFlavors: 3, slices: 12, label: 'Família' }
+};
+const BORDER_PRICE = 10.00;
 
+const DRINKS_PRICE = {
+  'Suco de Bacuri (Sem Leite)':   7.00,
+  'Suco de Bacuri (Com Leite)':   9.00,
+  'Suco de Cajá (Sem Leite)':     7.00,
+  'Suco de Cajá (Com Leite)':     9.00,
+  'Suco de Maracujá (Sem Leite)': 7.00,
+  'Suco de Maracujá (Com Leite)': 9.00,
+  'Suco de Goiaba (Sem Leite)':   7.00,
+  'Suco de Goiaba (Com Leite)':   9.00,
+  'Coca-Cola Lata':               5.00,
+  'Guaraná Lata':                 5.00,
+  'Coca-Cola 1,5L':               12.00
+};
+
+const NEIGHBORHOODS = {
+  "Centro": 2.00,
+  "Favela": 3.00,
+  "Novo Horizonte": 3.00,
+  "Dona Neném": 3.00,
+  "Buraco D'água": 5.00,
+  "Boi Morto": 7.00,
+  "Tamboril": 7.00,
+  "Pitombeira": 5.00,
+  "Faveira": 5.00,
+  "Poeirão": 3.00,
+  "Lagoinha - Centro/Fio": 8.00,
+  "Sol Nascente": 9.00,
+  "Carrasco": 12.00,
+  "Estaca Zero": 8.00,
+  "Baixão do Coco": 10.00,
+  "Assentamento, Portal e Barreirinha": 9.00
+};
 
 // ============================================================
 // HELPERS
@@ -84,7 +126,6 @@ async function sendWebPush(orderId, payload) {
   const sub = pushSubscriptions.get(orderId);
   if (!sub) return;
   try {
-    // Adiciona o orderId ao payload para o sw.js gerar tag única
     const enriched = { ...payload, orderId };
     await webpush.sendNotification(sub, JSON.stringify(enriched));
     console.log(`📲 Push cliente enviado (${orderId.slice(0,6)})`);
@@ -130,7 +171,6 @@ function notifyClient(orderId, status, message) {
     url: '/'
   });
 
-  // Diagnóstico
   const hasSSE = clientStreams.has(orderId);
   const hasPush = pushSubscriptions.has(orderId);
   console.log(`[NOTIFY] ${orderId.slice(0,6)} → SSE: ${hasSSE ? '✅' : '❌'} | Push: ${hasPush ? '✅' : '❌'}`);
@@ -142,24 +182,80 @@ function requireAdmin(req, res, next) {
   next();
 }
 
+// ============================================================
+// VALIDAÇÃO E RECÁLCULO SERVER-SIDE
+// ============================================================
 function validateOrder(body) {
   const errors = [];
-  if (!body || typeof body !== 'object') errors.push('Payload inválido');
+  if (!body || typeof body !== 'object') {
+    errors.push('Payload inválido');
+    return errors;
+  }
   if (!body.customer?.name) errors.push('Nome do cliente é obrigatório');
   if (!body.customer?.phone) errors.push('Telefone é obrigatório');
   if (!Array.isArray(body.items) || body.items.length === 0) errors.push('Pedido sem itens');
-  if (typeof body.total !== 'number') errors.push('Total inválido');
-
   const isRetirada = body.deliveryType === 'retirada';
   if (!isRetirada && !body.customer?.neighborhood) {
     errors.push('Bairro é obrigatório para entrega');
   }
+  if (!isRetirada && body.customer?.neighborhood && !NEIGHBORHOODS[body.customer.neighborhood]) {
+    errors.push('Bairro não atendido');
+  }
   return errors;
+}
+
+function recalculateTotal(body) {
+  let subtotal = 0;
+  const itemsCalc = [];
+
+  for (const item of body.items) {
+    const qty = Number(item.quantity) || 0;
+    if (qty <= 0) return { error: 'Quantidade inválida' };
+
+    let unitPrice = 0;
+
+    if (item.type === 'pizza') {
+      // Encontra o tamanho pelo label ou pela chave
+      const sizeKey = Object.keys(PIZZA_SIZES).find(
+        k => PIZZA_SIZES[k].label === item.size || k === item.size
+      );
+      if (!sizeKey) return { error: `Tamanho de pizza inválido: ${item.size}` };
+      
+      unitPrice = PIZZA_SIZES[sizeKey].price;
+      
+      if (item.border && item.border !== 'Sem borda') {
+        // Bordas válidas (Cheddar, Catupiry, Chocolate Branco, Chocolate Preto)
+        const validBorders = ['Cheddar', 'Catupiry', 'Chocolate Branco', 'Chocolate Preto'];
+        if (!validBorders.includes(item.border)) {
+          return { error: `Borda inválida: ${item.border}` };
+        }
+        unitPrice += BORDER_PRICE;
+      }
+    } else if (item.type === 'drink') {
+      // O frontend já envia o nome composto (Ex: "Suco de Cajá (Com Leite)")
+      unitPrice = DRINKS_PRICE[item.name];
+      if (unitPrice == null) {
+        return { error: `Bebida desconhecida: ${item.name}` };
+      }
+    } else {
+      return { error: `Tipo de item inválido: ${item.type}` };
+    }
+
+    const totalPrice = unitPrice * qty;
+    subtotal += totalPrice;
+    itemsCalc.push({ ...item, unitPrice, totalPrice, quantity: qty });
+  }
+
+  const isRetirada = body.deliveryType === 'retirada';
+  const deliveryFee = isRetirada ? 0 : (NEIGHBORHOODS[body.customer.neighborhood] || 0);
+  const total = subtotal + deliveryFee;
+
+  return { subtotal, deliveryFee, total, items: itemsCalc };
 }
 
 function csvEscape(v) {
   if (v == null) return '';
-  const s = String(v).replace(/"/g, '""');
+  const s = String(v).replace(/"/g, '""').replace(/;/g, ',');
   return `"${s}"`;
 }
 
@@ -173,9 +269,13 @@ app.post('/api/orders', (req, res) => {
     return res.status(400).json({ error: 'Dados inválidos', details: errors });
   }
 
+  const calc = recalculateTotal(req.body);
+  if (calc.error) {
+    return res.status(400).json({ error: calc.error });
+  }
+
   const orderId = crypto.randomUUID();
   const clientToken = crypto.randomBytes(24).toString('hex');
-
   const isRetirada = req.body.deliveryType === 'retirada';
 
   const order = {
@@ -184,12 +284,12 @@ app.post('/api/orders', (req, res) => {
     status: 'novo',
     deliveryType: req.body.deliveryType || 'entrega',
     customer: req.body.customer,
-    items: req.body.items,
+    items: calc.items,
     payment: req.body.payment,
     change: req.body.change || '',
-    subtotal: req.body.subtotal,
-    deliveryFee: req.body.deliveryFee,
-    total: req.body.total
+    subtotal: calc.subtotal,
+    deliveryFee: calc.deliveryFee,
+    total: calc.total
   };
 
   orders.set(orderId, order);
@@ -216,7 +316,7 @@ app.post('/api/orders', (req, res) => {
     title: '🍕 Novo pedido!',
     body: `${order.customer.name} • ${isRetirada ? 'Retirada' : order.customer.neighborhood} • R$ ${order.total.toFixed(2)}`,
     url: '/'
-  });
+  }).catch(() => {});
 
   const local = isRetirada ? 'Retirada' : (order.customer.neighborhood || '—');
   console.log(`[NOVO] ${order.customer.name} • ${local} • R$ ${order.total.toFixed(2)}`);
@@ -248,7 +348,6 @@ app.get('/api/orders/:id/stream', (req, res) => {
     res.write(`data: ${JSON.stringify({
       type: 'init',
       status: order.status,
-      timeLimitMinutes: order.timeLimitMinutes,
       createdAt: order.createdAt
     })}\n\n`);
   }
@@ -380,8 +479,6 @@ app.delete('/api/admin/orders/:id', requireAdmin, (req, res) => {
     return res.status(404).json({ error: 'Pedido não encontrado' });
   }
 
-  // 1. Avisa o cliente via SSE silencioso (sem push, sem toast)
-  //    para o app limpar o pizzaActiveOrder se for o pedido dele
   const streams = clientStreams.get(id);
   if (streams) {
     const data = `data: ${JSON.stringify({ type: 'order_cancelled' })}\n\n`;
@@ -391,19 +488,16 @@ app.delete('/api/admin/orders/:id', requireAdmin, (req, res) => {
     clientStreams.delete(id);
   }
 
-  // 2. Remove o pedido do estado
   orders.delete(id);
   orderTokens.delete(id);
   pushSubscriptions.delete(id);
 
-  // 3. Avisa todos os ADMs conectados para remover o card
   broadcastToAdmins({ type: 'order_removed', orderId: id });
 
   console.log(`[EXCLUSAO] Pedido ${id.slice(0,6)} removido`);
   res.json({ ok: true, removed: id });
 });
 
-// ---------- Exportar CSV ----------
 // ---------- Exportar CSV ----------
 app.get('/api/admin/orders/export', requireAdmin, (req, res) => {
   const list = Array.from(orders.values())
@@ -456,7 +550,6 @@ app.get('/api/admin/orders/export', requireAdmin, (req, res) => {
     ].map(csvEscape).join(';');
   });
 
-  // ⬇️ ESTE BLOCO ESTAVA FALTANDO
   const csv = '\uFEFF' + [headers.map(csvEscape).join(';'), ...rows].join('\r\n');
   const filename = `relatorio-pizza-${new Date().toISOString().slice(0,10)}.csv`;
 
@@ -466,7 +559,6 @@ app.get('/api/admin/orders/export', requireAdmin, (req, res) => {
 
   console.log(`[EXPORT] CSV com ${list.length} pedidos`);
 });
-
 
 // ---------- Push do ADM ----------
 app.post('/api/admin/push/subscribe', requireAdmin, (req, res) => {
@@ -500,5 +592,5 @@ app.get('/api/health', (req, res) => {
 // START
 // ============================================================
 app.listen(PORT, () => {
-  console.log(`🍕 Backend Pizza da Família v4 (sem persistência) na porta ${PORT}`);
+  console.log(`🍕 Backend Pizza da Família v5 (sem persistência) na porta ${PORT}`);
 });
