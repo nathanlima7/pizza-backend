@@ -1,7 +1,8 @@
 // ============================================================
-// PIZZA DA FAMÍLIA - BACKEND v5
+// PIZZA DA FAMÍLIA - BACKEND v6
 // Node.js + Express + SSE (cliente e ADM) + Web Push
 // Estado 100% em memória (sem persistência)
+// + Status da Loja (aberto/fechado) com SSE público
 // ============================================================
 
 const express = require('express');
@@ -56,7 +57,12 @@ const clientStreams = new Map();             // id -> Set(res)
 const adminStreams = new Set();              // Set(res)
 const pushSubscriptions = new Map();         // id -> subscription (cliente)
 const admPushSubscriptions = new Map();      // endpoint -> subscription (ADM)
+const storeStatusStreams = new Set();        // Set(res) - SSE público do status da loja
 const MAX_ORDERS = 200;
+
+// Status da loja (em memória). Default vem de env STORE_DEFAULT_OPEN (true se ausente)
+let storeOpen = process.env.STORE_DEFAULT_OPEN !== 'false';
+let storeUpdatedAt = new Date().toISOString();
 
 // ============================================================
 // DADOS DE NEGÓCIO (duplicados do frontend para validação)
@@ -119,6 +125,19 @@ function broadcastToAdmins(payload) {
   for (const res of adminStreams) {
     try { res.write(data); } catch { adminStreams.delete(res); }
   }
+}
+
+function broadcastStoreStatus() {
+  const payload = {
+    type: 'store_status',
+    open: storeOpen,
+    updatedAt: storeUpdatedAt
+  };
+  const data = `data: ${JSON.stringify(payload)}\n\n`;
+  for (const res of storeStatusStreams) {
+    try { res.write(data); } catch { storeStatusStreams.delete(res); }
+  }
+  console.log(`[LOJA] Status → ${storeOpen ? 'ABERTA' : 'FECHADA'} (${storeStatusStreams.size} clientes SSE)`);
 }
 
 async function sendWebPush(orderId, payload) {
@@ -220,9 +239,9 @@ function recalculateTotal(body) {
         k => PIZZA_SIZES[k].label === item.size || k === item.size
       );
       if (!sizeKey) return { error: `Tamanho de pizza inválido: ${item.size}` };
-      
+
       unitPrice = PIZZA_SIZES[sizeKey].price;
-      
+
       if (item.border && item.border !== 'Sem borda') {
         // Bordas válidas (Cheddar, Catupiry, Chocolate Branco, Chocolate Preto)
         const validBorders = ['Cheddar', 'Catupiry', 'Chocolate Branco', 'Chocolate Preto'];
@@ -263,7 +282,42 @@ function csvEscape(v) {
 // ROTAS PÚBLICAS (cliente)
 // ============================================================
 
+// ---- Status da Loja (GET público) ----
+app.get('/api/store-status', (req, res) => {
+  res.json({ open: storeOpen, updatedAt: storeUpdatedAt });
+});
+
+// ---- Status da Loja (SSE público) ----
+app.get('/api/store-status/stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders();
+
+  // Envia o estado atual imediatamente
+  res.write(`data: ${JSON.stringify({
+    type: 'store_status',
+    open: storeOpen,
+    updatedAt: storeUpdatedAt
+  })}\n\n`);
+
+  const heartbeat = setInterval(() => res.write(': ping\n\n'), 25000);
+  storeStatusStreams.add(res);
+  console.log(`[SSE-LOJA] Cliente conectado. Total: ${storeStatusStreams.size}`);
+
+  req.on('close', () => {
+    clearInterval(heartbeat);
+    storeStatusStreams.delete(res);
+  });
+});
+
 app.post('/api/orders', (req, res) => {
+  // Bloqueio server-side: loja fechada não aceita pedidos
+  if (!storeOpen) {
+    return res.status(503).json({ error: 'Loja fechada no momento. Voltamos em breve!' });
+  }
+
   const errors = validateOrder(req.body);
   if (errors.length > 0) {
     return res.status(400).json({ error: 'Dados inválidos', details: errors });
@@ -389,6 +443,23 @@ app.get('/api/vapid-public-key', (req, res) => {
 // ROTAS PROTEGIDAS (ADM)
 // ============================================================
 
+// ---- Status da Loja (ADM) ----
+app.put('/api/admin/store-status', requireAdmin, (req, res) => {
+  const { open } = req.body || {};
+  if (typeof open !== 'boolean') {
+    return res.status(400).json({ error: 'Campo "open" deve ser booleano' });
+  }
+  storeOpen = open;
+  storeUpdatedAt = new Date().toISOString();
+  broadcastStoreStatus();
+  broadcastToAdmins({
+    type: 'store_status',
+    open: storeOpen,
+    updatedAt: storeUpdatedAt
+  });
+  res.json({ ok: true, open: storeOpen, updatedAt: storeUpdatedAt });
+});
+
 app.get('/api/admin/orders', requireAdmin, (req, res) => {
   const list = Array.from(orders.values())
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
@@ -405,6 +476,13 @@ app.get('/api/admin/orders/stream', requireAdmin, (req, res) => {
   const initial = Array.from(orders.values())
     .sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt));
   res.write(`data: ${JSON.stringify({ type: 'init', orders: initial })}\n\n`);
+
+  // Envia status atual da loja para sincronizar o switch
+  res.write(`data: ${JSON.stringify({
+    type: 'store_status',
+    open: storeOpen,
+    updatedAt: storeUpdatedAt
+  })}\n\n`);
 
   const heartbeat = setInterval(() => res.write(': ping\n\n'), 25000);
   adminStreams.add(res);
@@ -582,6 +660,9 @@ app.get('/api/health', (req, res) => {
     orderTokens: orderTokens.size,
     adminStreams: adminStreams.size,
     clientStreams: clientStreams.size,
+    storeStatusStreams: storeStatusStreams.size,
+    storeOpen: storeOpen,
+    storeUpdatedAt: storeUpdatedAt,
     pushClientSubs: pushSubscriptions.size,
     admPushSubs: admPushSubscriptions.size,
     push: pushEnabled
@@ -592,5 +673,6 @@ app.get('/api/health', (req, res) => {
 // START
 // ============================================================
 app.listen(PORT, () => {
-  console.log(`🍕 Backend Pizza da Família v5 (sem persistência) na porta ${PORT}`);
+  console.log(`🍕 Backend Pizza da Família v6 (sem persistência) na porta ${PORT}`);
+  console.log(`🏪 Loja iniciada como: ${storeOpen ? 'ABERTA' : 'FECHADA'} (STORE_DEFAULT_OPEN=${process.env.STORE_DEFAULT_OPEN ?? 'não definido'})`);
 });
